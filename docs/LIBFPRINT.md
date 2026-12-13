@@ -1,5 +1,9 @@
 # Integrating the driver into libfprint
 
+Run [`./install.sh`](../install.sh) as a regular user to build and install
+both components. See the [quick start](../README.md#quick-start) for
+dependencies and build options. The steps below describe manual integration.
+
 The driver in [`../contrib/samsung7301.c`](../contrib/samsung7301.c) is a
 libfprint driver, but not an image device driver: the frames of this sensor
 do not carry enough minutiae for libfprint's NBIS/bozorth3 path, so the
@@ -85,12 +89,15 @@ needs a rule of its own:
 SUBSYSTEM=="usb", ATTR{idVendor}=="04e8", ATTR{idProduct}=="7301", TAG+="uaccess"
 ```
 
-See [`../contrib/99-samsung-7301.rules`](../contrib/99-samsung-7301.rules).
+For direct access by the logged-in user, install
+[`60-samsung-7301.rules`](../contrib/60-samsung-7301.rules) under
+`/etc/udev/rules.d/` before reloading udev rules. The numeric prefix
+places it before the rule that applies seat permissions.
 
 ## 6. Enrol a finger
 
-The enrolment is a **fresh** one: the prints of the earlier NBIS driver are
-of an incompatible layout and are refused with an explicit error.
+Existing `samsung7301-sourceafis-v1` prints work after an upgrade. Use
+fresh enrolment for a new installation or to replace an old NBIS print.
 
 ```sh
 fprintd-enroll -f right-index-finger "$USER"
@@ -137,11 +144,10 @@ the tool the configuration was recovered with.
 
 ## The capture
 
-One press of the finger is captured as a **burst of 32 real frames**, 80 ms
-apart.  The finger has to rest on the sensor for 150 ms before the first
-exposure.  Every frame of the burst is a real frame of the sensor and all of
-them are kept; the matcher decides which of them carry any ridge
-information.
+The driver waits 150 ms for contact to settle and leaves at least 80 ms
+between captures. Verification checks at frames 2, 4, 8, 12 and 16. The
+helper extracts reference templates once per press and scores only new
+probes at each check. Enrollment sends all 16 frames together.
 
 ## The stored print
 
@@ -179,9 +185,9 @@ with an error that asks for a new enrolment.
   from the environment, from a print or from any other source.
 
 * **The result of the helper is validated before it is used.**  The driver
-  checks that the output is exactly one line with eight fields, that the
+  checks that each batch returns exactly one line with eight fields, that the
   scores are finite and non negative, that the selected frame count is 0..4,
-  that the indices are inside the burst, distinct and marked as unused
+  that the indices are inside the batch, distinct and marked as unused
   where they are unused, and that a selected frame is eligible and matches
   the references when there are references.  A result that does not satisfy
   this is an error, never a match.

@@ -97,6 +97,7 @@ enum { FP_DEVICE_RETRY_GENERAL = 1 };
 #define FPI_DEVICE_SAMSUNG7301(p) ((FpiDeviceSamsung7301 *) (p))
 #define AFIS_THRESHOLD 40.0
 #define CAPTURE_FRAMES 16
+#define VERIFY_FIRST_FRAMES 2
 #define VERIFY_EARLY_FRAMES 4
 #define BURST_DELAY 80
 #define CONTACT_SETTLE 150
@@ -180,17 +181,20 @@ static void test_burst_gates_helper_and_keeps_enrollment(void)
 static void test_success_at_each_checkpoint(void)
 {
   FpiDeviceSamsung7301 d; FpiSsm ssm; GPtrArray frames;
-  for (guint match_at = VERIFY_EARLY_FRAMES; match_at <= CAPTURE_FRAMES;
-       match_at += VERIFY_EARLY_FRAMES) {
+  for (guint match_at = VERIFY_FIRST_FRAMES; match_at <= CAPTURE_FRAMES;
+       match_at = match_at == VERIFY_FIRST_FRAMES ? VERIFY_EARLY_FRAMES :
+                                                     match_at + VERIFY_EARLY_FRAMES) {
     setup(&d, &ssm, &frames, 0); d.verifying = TRUE;
     for (guint captured = 1; captured <= match_at; captured++) {
       frames.len++;
       s7301_burst_next(&d);
-      if (captured % VERIFY_EARLY_FRAMES != 0) {
+      if (captured != VERIFY_FIRST_FRAMES && captured % VERIFY_EARLY_FRAMES != 0) {
         assert(ssm.action == ACT_DELAYED && ssm.target == C_TRIGGER);
         continue;
       }
-      assert(ssm.action == ACT_JUMP && ssm.target == C_HELPER && frames.len == 4);
+      const guint batch_size = captured <= VERIFY_EARLY_FRAMES ? VERIFY_FIRST_FRAMES :
+                                                                  VERIFY_EARLY_FRAMES;
+      assert(ssm.action == ACT_JUMP && ssm.target == C_HELPER && frames.len == batch_size);
       d.helper_result.quality_max = 40;
       d.helper_result.best_cross = captured == match_at ? 40 : 39;
       s7301_result(&d);
@@ -207,22 +211,28 @@ static void test_fallback(void)
   FpiDeviceSamsung7301 d; FpiSsm ssm; GPtrArray frames;
 
   for (int weak = 0; weak < 2; weak++) {
-    setup(&d, &ssm, &frames, 4); d.verifying = TRUE;
+    setup(&d, &ssm, &frames, 0); d.verifying = TRUE;
     d.helper_result.quality_max = weak ? 39 : 50;
     d.helper_result.best_cross = weak ? 0 : 39;
-    s7301_burst_next(&d);
-    assert(ssm.action == ACT_JUMP && ssm.target == C_HELPER);
+    for (guint captured = 1; captured <= VERIFY_FIRST_FRAMES; captured++) {
+      frames.len++;
+      s7301_burst_next(&d);
+    }
+    assert(ssm.action == ACT_JUMP && ssm.target == C_HELPER &&
+           frames.len == VERIFY_FIRST_FRAMES);
     monotonic_time += 25500; /* 25.5 ms matching leaves 54.5 ms to round up. */
     s7301_result(&d);
     assert(ssm.action == ACT_DELAYED && ssm.target == C_TRIGGER && ssm.delay == 55);
     assert(d.verify_result == FPI_MATCH_FAIL && !d.verify_error);
-    for (guint captured = 5; captured <= CAPTURE_FRAMES; captured++) {
+    for (guint captured = VERIFY_FIRST_FRAMES + 1; captured <= CAPTURE_FRAMES; captured++) {
       frames.len++;
       ssm.action = ACT_NONE;
       monotonic_time += 185000;
       s7301_burst_next(&d);
-      if (captured % VERIFY_EARLY_FRAMES == 0) {
-        assert(ssm.action == ACT_JUMP && ssm.target == C_HELPER && frames.len == 4);
+      if (captured == VERIFY_FIRST_FRAMES || captured % VERIFY_EARLY_FRAMES == 0) {
+        const guint batch_size = captured <= VERIFY_EARLY_FRAMES ? VERIFY_FIRST_FRAMES :
+                                                                    VERIFY_EARLY_FRAMES;
+        assert(ssm.action == ACT_JUMP && ssm.target == C_HELPER && frames.len == batch_size);
         /* Later batches are too weak on their own, including the final one. */
         d.helper_result.quality_max = 35;
         d.helper_result.best_cross = 0;
@@ -236,11 +246,14 @@ static void test_fallback(void)
         }
         ssm.action = ACT_NONE;
         /* A later check gets a fresh interval, not the deadline from frame 4. */
-        monotonic_time += captured == 8 ? 12500 : (weak ? 140000 : 80000);
+        monotonic_time += captured == 8 ? 12500 : (captured == VERIFY_EARLY_FRAMES ? 0 :
+                                                   (weak ? 140000 : 80000));
         s7301_result(&d);
         assert(ssm.target == C_TRIGGER);
         if (captured == 8)
           assert(ssm.action == ACT_DELAYED && ssm.delay == 68);
+        else if (captured == VERIFY_EARLY_FRAMES)
+          assert(ssm.action == ACT_DELAYED && ssm.delay == BURST_DELAY);
         else
           assert(ssm.action == ACT_JUMP);
         assert(d.verify_result == FPI_MATCH_FAIL && !d.verify_error);
@@ -290,8 +303,10 @@ static void test_cancelled_burst_does_not_affect_next_scan(void)
   for (guint captured = 1; captured <= CAPTURE_FRAMES; captured++) {
     frames.len++;
     s7301_burst_next(&d);
-    if (captured % VERIFY_EARLY_FRAMES == 0) {
-      assert(ssm.action == ACT_JUMP && ssm.target == C_HELPER);
+    if (captured == VERIFY_FIRST_FRAMES || captured % VERIFY_EARLY_FRAMES == 0) {
+      const guint batch_size = captured <= VERIFY_EARLY_FRAMES ? VERIFY_FIRST_FRAMES :
+                                                                  VERIFY_EARLY_FRAMES;
+      assert(ssm.action == ACT_JUMP && ssm.target == C_HELPER && frames.len == batch_size);
       s7301_result(&d);
       assert(ssm.target == (captured == CAPTURE_FRAMES ? C_RESTORE_DETECT : C_TRIGGER));
     }

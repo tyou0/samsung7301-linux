@@ -1,3 +1,9 @@
+2026-12-14 - Reuse reference templates within a verification
+- Extract references once while capturing the first two probes. Check at
+  frames 2, 4, 8, 12 and 16 with the existing threshold of 40.
+- Build and install the compatible helper and driver with ./install.sh.
+  Existing SourceAFIS prints remain usable.
+
 2026-12-03 - Less work on later verification checks
 - Score each captured probe once instead of rescoring earlier probes at
   every check. A full 16-frame attempt sends 16 probes to the matcher

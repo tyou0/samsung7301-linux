@@ -4,21 +4,34 @@
  *
  * The driver captures native 160x160 frames of the sensor and hands them to
  * this helper over a pipe.  The helper extracts real SourceAFIS templates
- * from those frames and prints exactly one result line on stdout:
+ * from those frames.  S731AF01 prints one result line on stdout; S731AF02
+ * prints a length-prefixed result line for each probe batch:
  *
  *   OK <quality_max> <best_cross> <selected_count> <i0> <i1> <i2> <i3>
  *
- * Every failure prints nothing on stdout and exits with a non zero status.
+ * A failure exits with a non zero status.  A session can already have
+ * returned results for earlier batches when a later batch fails.
  *
  * Input (stdin, exact, little endian):
  *
- *   offset  0   8 bytes   magic, ASCII "S731AF01"
- *   offset  8   u32       probe_count      (1..32)
- *   offset 12   u32       reference_count  (0..32)
- *   offset 16            probe_count frames of 25600 bytes
- *                        reference_count frames of 25600 bytes
- *   end                 the stream has to end here, trailing bytes are an
- *                       error
+ *   S731AF01 (one-shot):
+ *     offset  0   8 bytes   magic
+ *     offset  8   u32       probe_count      (1..32)
+ *     offset 12   u32       reference_count  (0..32)
+ *     offset 16            probe frames, then reference frames
+ *     end                   trailing bytes are an error
+ *
+ *   S731AF02 (verification session):
+ *     offset  0   8 bytes   magic
+ *     offset  8   u32       reserved         (0)
+ *     offset 12   u32       reference_count  (1..32)
+ *     offset 16            reference frames
+ *     then                  repeated u32 probe_count (1..16), probe frames;
+ *                           at most 16 probes total
+ *     end                   EOF at a batch boundary after at least one batch
+ *
+ *   Each session response is u32le byte_length followed by the ASCII result
+ *   line and newline.  The one-shot response remains just the result line.
  *
  * The frames are the native sensor frames, 160x160 8 bit grey, without any
  * header and without any resizing.  The helper does the image preparation
@@ -63,6 +76,7 @@ internal static class Program
 
     /* Bounds of the wire protocol. */
     private const int MaxFrames = 32;
+    private const int MaxSessionProbes = 16;
     private const int MaxSelected = 4;
     private const int HeaderBytes = 16;
 
@@ -74,6 +88,7 @@ internal static class Program
     private const double MatchThreshold = 40.0;
 
     private static readonly byte[] Magic = Encoding.ASCII.GetBytes("S731AF01");
+    private static readonly byte[] SessionMagic = Encoding.ASCII.GetBytes("S731AF02");
 
     private static int Main()
     {
@@ -91,7 +106,22 @@ internal static class Program
 
     private static int Run()
     {
-        var input = ReadInput();
+        var stdin = Console.OpenStandardInput();
+        var header = new byte[HeaderBytes];
+        if (!ReadExactly(stdin, header))
+            Fail("input shorter than the header");
+
+        if (header.AsSpan(0, Magic.Length).SequenceEqual(Magic))
+            return RunV1(ReadInput(stdin, header));
+        if (header.AsSpan(0, SessionMagic.Length).SequenceEqual(SessionMagic))
+            return RunV2(stdin, header);
+
+        Fail("bad magic");
+        return 1;
+    }
+
+    private static int RunV1(byte[] input)
+    {
         uint probeCount = ReadU32Le(input, 8);
         uint referenceCount = ReadU32Le(input, 12);
 
@@ -108,6 +138,75 @@ internal static class Program
         /* Extract the real templates once. */
         var probeTemplates = Extract(probes);
         var referenceTemplates = Extract(references);
+
+        var line = CreateResultLine(probes, probeTemplates, referenceTemplates);
+        Console.Out.Write(line);
+        Console.Out.Write('\n');
+        Console.Out.Flush();
+        return 0;
+    }
+
+    private static int RunV2(Stream stdin, byte[] header)
+    {
+        uint reserved = ReadU32Le(header, 8);
+        uint referenceCount = ReadU32Le(header, 12);
+
+        if (reserved != 0)
+            Fail("reserved header field must be zero");
+        if (referenceCount < 1 || referenceCount > MaxFrames)
+            Fail($"reference count {referenceCount} out of range (1..{MaxFrames})");
+
+        var references = new byte[referenceCount][];
+        for (uint i = 0; i < referenceCount; i++)
+        {
+            references[i] = new byte[FrameBytes];
+            if (!ReadExactly(stdin, references[i]))
+                Fail("input shorter than the announced reference frames");
+        }
+
+        /* Session references are extracted once and reused by every batch. */
+        var referenceTemplates = Extract(references);
+        uint totalProbes = 0;
+        var stdout = Console.OpenStandardOutput();
+
+        while (true)
+        {
+            uint? announcedCount = ReadBatchCount(stdin);
+            if (!announcedCount.HasValue)
+            {
+                if (totalProbes == 0)
+                    Fail("session has no batches");
+                return 0;
+            }
+
+            uint probeCount = announcedCount.Value;
+            if (probeCount < 1 || probeCount > MaxSessionProbes - totalProbes)
+                Fail($"invalid batch size {probeCount} after {totalProbes} probes");
+
+            var probes = new byte[probeCount][];
+            for (uint i = 0; i < probeCount; i++)
+            {
+                probes[i] = new byte[FrameBytes];
+                if (!ReadExactly(stdin, probes[i]))
+                    Fail("input shorter than the announced probe frames");
+            }
+
+            string line = CreateResultLine(probes, Extract(probes), referenceTemplates);
+            byte[] result = Encoding.ASCII.GetBytes(line + "\n");
+            WriteU32Le(stdout, (uint)result.Length);
+            stdout.Write(result);
+            stdout.Flush();
+
+            totalProbes += probeCount;
+        }
+    }
+
+    private static string CreateResultLine(byte[][] probes,
+                                           FingerprintTemplate?[] probeTemplates,
+                                           FingerprintTemplate?[] referenceTemplates)
+    {
+        uint probeCount = (uint)probes.Length;
+        uint referenceCount = (uint)referenceTemplates.Length;
 
         /* One matcher per probe.  Building the matcher is the expensive part
          * of a SourceAFIS match, so it is built once and reused for the self
@@ -207,29 +306,19 @@ internal static class Program
         if (!double.IsFinite(qualityMax) || !double.IsFinite(bestCross))
             Fail("non finite score");
 
-        var line = string.Format(CultureInfo.InvariantCulture,
-                                 "OK {0} {1} {2} {3} {4} {5} {6}",
-                                 Format(qualityMax),
-                                 Format(bestCross),
-                                 selected.Count,
-                                 indices[0], indices[1], indices[2], indices[3]);
-        Console.Out.Write(line);
-        Console.Out.Write('\n');
-        Console.Out.Flush();
-        return 0;
+        return string.Format(CultureInfo.InvariantCulture,
+                             "OK {0} {1} {2} {3} {4} {5} {6}",
+                             Format(qualityMax),
+                             Format(bestCross),
+                             selected.Count,
+                             indices[0], indices[1], indices[2], indices[3]);
     }
 
     /* Read the exact input: the header first, then the payload that the
      * counts announce, then the end of the stream.  Nothing is read beyond
      * the announced size. */
-    private static byte[] ReadInput()
+    private static byte[] ReadInput(Stream stdin, byte[] header)
     {
-        var stdin = Console.OpenStandardInput();
-
-        var header = new byte[HeaderBytes];
-        if (!ReadExactly(stdin, header.AsSpan(0, HeaderBytes)))
-            Fail("input shorter than the header");
-
         if (!header.AsSpan(0, Magic.Length).SequenceEqual(Magic))
             Fail("bad magic");
 
@@ -252,6 +341,29 @@ internal static class Program
             Fail("trailing bytes after the announced frames");
 
         return input;
+    }
+
+    private static uint? ReadBatchCount(Stream stdin)
+    {
+        int first = stdin.ReadByte();
+        if (first < 0)
+            return null;
+
+        var count = new byte[sizeof(uint)];
+        count[0] = (byte)first;
+        if (!ReadExactly(stdin, count.AsSpan(1)))
+            Fail("truncated batch probe count");
+        return ReadU32Le(count, 0);
+    }
+
+    private static void WriteU32Le(Stream stream, uint value)
+    {
+        Span<byte> bytes = stackalloc byte[sizeof(uint)];
+        bytes[0] = (byte)value;
+        bytes[1] = (byte)(value >> 8);
+        bytes[2] = (byte)(value >> 16);
+        bytes[3] = (byte)(value >> 24);
+        stream.Write(bytes);
     }
 
     /* Extract one template per frame.  A frame that carries no usable ridge

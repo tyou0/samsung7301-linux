@@ -32,9 +32,9 @@
  *   /usr/local/libexec/libfprint-samsung7301-afis
  *
  * The helper is started without a shell, with a fixed path and without any
- * argument, it reads the frames from stdin and prints one result line on
- * stdout.  The driver validates that line and the exit status of the helper
- * before it acts on it.  See contrib/sourceafis-matcher/README.md.
+ * argument. It reads frames from stdin and returns one result per batch.
+ * The driver validates the results and helper exit before reporting a match.
+ * See contrib/sourceafis-matcher/README.md.
  *
  * The enrolled print is a #FPI_PRINT_RAW print whose data is the variant
  * "(saay)": the version string "samsung7301-sourceafis-v1" and the native
@@ -107,8 +107,9 @@ static const FpIdEntry id_table[] = {
  * over the four the matcher can use.
  */
 #define CAPTURE_FRAMES 16
-/* A verification is checked every this many frames of the burst; a match
- * ends the burst early, anything else continues it to CAPTURE_FRAMES. */
+/* Check after two frames, then at each multiple of four. Only a match
+ * ends the burst early. */
+#define VERIFY_FIRST_FRAMES 2
 #define VERIFY_EARLY_FRAMES 4
 
 /* The delay between two frames of the burst. */
@@ -124,6 +125,7 @@ static const FpIdEntry id_table[] = {
 
 /* The magic of the wire protocol of the helper. */
 #define HELPER_MAGIC "S731AF01"
+#define VERIFY_MAGIC "S731AF02"
 
 /* The helper is bounded: it is killed when it takes too long. */
 #define HELPER_TIMEOUT_MS 15000
@@ -464,6 +466,8 @@ struct _FpiDeviceSamsung7301
   GBytes            *helper_stderr;
   GSource           *helper_timeout;
   GError            *helper_error;
+  guint32            reply_size;
+  guint8             reply[HELPER_MAX_OUTPUT];
   gboolean           helper_done;
   gboolean           helper_timed_out;
   gint               helper_status;
@@ -936,25 +940,20 @@ s7301_dev_close (FpDevice *dev)
 
 /* ── The matcher helper ──────────────────────────────────────────────────── */
 
-/* Build the input of the helper: the magic, the two counts and the frames.
- * The probes are the frames of the burst, the references are the frames that
- * were enrolled so far. */
+/* Enrollment sends the whole burst. Verification starts with references
+ * only, so the helper can extract them while the sensor captures probes. */
 static GBytes *
 s7301_helper_build_input (FpiDeviceSamsung7301 *self)
 {
   GByteArray *buf = g_byte_array_new ();
-  guint8 header[16];
-  guint32 counts[2];
+  guint32 probes = self->verifying ? 0 : self->frames->len;
+  guint32 counts[] = { GUINT32_TO_LE (probes), GUINT32_TO_LE (self->refs->len) };
   guint i;
 
-  memcpy (header, HELPER_MAGIC, 8);
-  counts[0] = GUINT32_TO_LE ((guint32) self->frames->len);
-  counts[1] = GUINT32_TO_LE ((guint32) self->refs->len);
-  memcpy (header + 8, &counts[0], 4);
-  memcpy (header + 12, &counts[1], 4);
-  g_byte_array_append (buf, header, sizeof (header));
+  g_byte_array_append (buf, (const guint8 *) (self->verifying ? VERIFY_MAGIC : HELPER_MAGIC), 8);
+  g_byte_array_append (buf, (const guint8 *) counts, sizeof (counts));
 
-  for (i = 0; i < self->frames->len; i++)
+  for (i = 0; i < probes; i++)
     g_byte_array_append (buf, g_ptr_array_index (self->frames, i), IMG_SIZE);
 
   for (i = 0; i < self->refs->len; i++)
@@ -1200,6 +1199,14 @@ s7301_helper_parse (FpiDeviceSamsung7301 *self,
       return FALSE;
     }
 
+  if (self->verifying && result->best_cross >= AFIS_THRESHOLD &&
+      result->selected_count == 0)
+    {
+      g_set_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
+                   "the matcher reported a match without a selected probe");
+      return FALSE;
+    }
+
   return TRUE;
 }
 
@@ -1365,7 +1372,17 @@ s7301_helper_maybe_finish (FpiDeviceSamsung7301 *self)
       return;
     }
 
-  if (!s7301_helper_parse (self, self->helper_stdout, &self->helper_result, &error))
+  /* Session replies have already been consumed. Reject any extra output. */
+  if (self->verifying && g_bytes_get_size (self->helper_stdout) != 0)
+    {
+      fpi_ssm_mark_failed (self->ssm,
+                           fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
+                                                     "trailing matcher output"));
+      return;
+    }
+
+  if (!self->verifying &&
+      !s7301_helper_parse (self, self->helper_stdout, &self->helper_result, &error))
     {
       fpi_ssm_mark_failed (self->ssm, error);
       return;
@@ -1376,6 +1393,111 @@ s7301_helper_maybe_finish (FpiDeviceSamsung7301 *self)
   s7301_helper_cleanup (self);
 
   fpi_ssm_next_state (self->ssm);
+}
+
+/* Only one pipe operation is pending at a time. A failure routes through
+ * the verification cleanup state, which kills and reaps the child. */
+static void
+s7301_reply_read (GObject *source, GAsyncResult *res, gpointer user_data)
+{
+  FpiDeviceSamsung7301 *self = user_data;
+  GError *error = NULL;
+  g_autoptr(GBytes) line = NULL;
+  gsize size;
+
+  if (!g_input_stream_read_all_finish (G_INPUT_STREAM (source), res, &size, &error))
+    {
+      fpi_ssm_mark_failed (self->ssm, error);
+      return;
+    }
+
+  if (size != self->reply_size)
+    {
+      fpi_ssm_mark_failed (self->ssm,
+                           fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO, "short matcher reply"));
+      return;
+    }
+
+  line = g_bytes_new (self->reply, size);
+  if (!s7301_helper_parse (self, line, &self->helper_result, &error))
+    {
+      fpi_ssm_mark_failed (self->ssm, error);
+      return;
+    }
+
+  fpi_ssm_next_state (self->ssm);
+}
+
+static void
+s7301_reply_size_read (GObject *source, GAsyncResult *res, gpointer user_data)
+{
+  FpiDeviceSamsung7301 *self = user_data;
+  GError *error = NULL;
+  gsize size;
+
+  if (!g_input_stream_read_all_finish (G_INPUT_STREAM (source), res, &size, &error))
+    {
+      fpi_ssm_mark_failed (self->ssm, error);
+      return;
+    }
+
+  self->reply_size = GUINT32_FROM_LE (self->reply_size);
+  if (size != sizeof (self->reply_size) || self->reply_size == 0 ||
+      self->reply_size > sizeof (self->reply))
+    {
+      fpi_ssm_mark_failed (self->ssm,
+                           fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO, "invalid matcher reply size"));
+      return;
+    }
+
+  g_input_stream_read_all_async (G_INPUT_STREAM (source), self->reply, self->reply_size,
+                                 G_PRIORITY_DEFAULT, NULL, s7301_reply_read, self);
+}
+
+static void
+s7301_session_written (GObject *source, GAsyncResult *res, gpointer user_data)
+{
+  FpiDeviceSamsung7301 *self = user_data;
+  GError *error = NULL;
+
+  if (!g_output_stream_write_all_finish (G_OUTPUT_STREAM (source), res, NULL, &error))
+    {
+      fpi_ssm_mark_failed (self->ssm, error);
+      return;
+    }
+  g_clear_pointer (&self->helper_input, g_bytes_unref);
+
+  if (self->frames->len == 0)
+    {
+      /* The reference header has no reply. Begin capturing the burst. */
+      fpi_ssm_next_state (self->ssm);
+      return;
+    }
+
+  g_input_stream_read_all_async (g_subprocess_get_stdout_pipe (self->helper),
+                                 &self->reply_size, sizeof (self->reply_size),
+                                 G_PRIORITY_DEFAULT, NULL, s7301_reply_size_read, self);
+}
+
+static void
+s7301_session_write (FpiDeviceSamsung7301 *self, GBytes *input)
+{
+  self->helper_input = input;
+  g_output_stream_write_all_async (g_subprocess_get_stdin_pipe (self->helper),
+                                   g_bytes_get_data (input, NULL), g_bytes_get_size (input),
+                                   G_PRIORITY_DEFAULT, NULL, s7301_session_written, self);
+}
+
+static void
+s7301_send_probes (FpiDeviceSamsung7301 *self)
+{
+  guint32 count = GUINT32_TO_LE (self->frames->len);
+  GByteArray *buf = g_byte_array_sized_new (sizeof (count) + self->frames->len * IMG_SIZE);
+
+  g_byte_array_append (buf, (const guint8 *) &count, sizeof (count));
+  for (guint i = 0; i < self->frames->len; i++)
+    g_byte_array_append (buf, g_ptr_array_index (self->frames, i), IMG_SIZE);
+  s7301_session_write (self, g_byte_array_free_to_bytes (buf));
 }
 
 /* Start the helper and hand it the frames. */
@@ -1397,7 +1519,8 @@ s7301_helper_start (FpiDeviceSamsung7301 *self)
   self->helper_stderr = NULL;
 
   /* The counts have to be inside the bounds of the protocol of the helper. */
-  if (self->frames->len < 1 || self->frames->len > HELPER_MAX_FRAMES ||
+  if ((self->verifying ? self->refs->len : self->frames->len) < 1 ||
+      self->frames->len > HELPER_MAX_FRAMES ||
       self->refs->len > HELPER_MAX_FRAMES)
     {
       fpi_ssm_mark_failed (self->ssm,
@@ -1425,14 +1548,18 @@ s7301_helper_start (FpiDeviceSamsung7301 *self)
       return;
     }
 
-  /* The input is kept until the helper is done. */
-  self->helper_input = s7301_helper_build_input (self);
-
   self->helper_timeout = fpi_device_add_timeout (FP_DEVICE (self),
                                                   HELPER_TIMEOUT_MS,
                                                   s7301_helper_timeout_cb,
                                                   self, NULL);
 
+  if (self->verifying)
+    {
+      s7301_session_write (self, s7301_helper_build_input (self));
+      return;
+    }
+
+  self->helper_input = s7301_helper_build_input (self);
   g_subprocess_communicate_async (self->helper, self->helper_input, NULL,
                                   s7301_helper_communicate_done, self);
 }
@@ -1455,6 +1582,7 @@ enum {
   C_WAIT_OFF_ZONES,
   C_HELPER,
   C_RESULT,
+  C_SESSION_CLOSE,
   C_NUM_STATES,
 };
 
@@ -1784,7 +1912,8 @@ s7301_burst_next (FpiDeviceSamsung7301 *self)
     }
 
   if (self->verifying &&
-      (captured % VERIFY_EARLY_FRAMES == 0 || captured == CAPTURE_FRAMES))
+      (captured == VERIFY_FIRST_FRAMES ||
+       captured % VERIFY_EARLY_FRAMES == 0 || captured == CAPTURE_FRAMES))
     {
       if (captured < CAPTURE_FRAMES)
         self->next_trigger_at = g_get_monotonic_time () +
@@ -2119,7 +2248,7 @@ s7301_result (FpiDeviceSamsung7301 *self)
     {
       const gint64 remaining = self->next_trigger_at - g_get_monotonic_time ();
 
-      /* The next helper run needs only the probes captured after this check. */
+      /* The next batch needs only the probes captured after this check. */
       self->scored_frames += self->frames->len;
       g_ptr_array_set_size (self->frames, 0);
 
@@ -2142,6 +2271,31 @@ static void
 s7301_capture_loop (FpiSsm *ssm, FpDevice *dev)
 {
   FpiDeviceSamsung7301 *self = FPI_DEVICE_SAMSUNG7301 (dev);
+
+  /* A session can outlive a failed USB transfer. Always reap it before
+   * reporting completion, including when cancellation interrupted capture. */
+  if (fpi_ssm_get_cur_state (ssm) == C_SESSION_CLOSE)
+    {
+      if (!self->helper)
+        {
+          fpi_ssm_mark_completed (ssm);
+          return;
+        }
+
+      if (fpi_ssm_get_error (ssm) || self->cancelled || fpi_device_action_is_cancelled (dev))
+        {
+          g_subprocess_force_exit (self->helper);
+          g_subprocess_wait_async (self->helper, NULL, s7301_helper_reap_cb, self);
+          return;
+        }
+
+      /* Closing stdin ends the session. Check EOF, stderr and exit status
+       * before the tentative result can reach fprintd. */
+      self->helper_input = g_bytes_new (NULL, 0);
+      g_subprocess_communicate_async (self->helper, self->helper_input, NULL,
+                                      s7301_helper_communicate_done, self);
+      return;
+    }
 
   if (self->cancelled || fpi_device_action_is_cancelled (dev))
     {
@@ -2174,7 +2328,10 @@ s7301_capture_loop (FpiSsm *ssm, FpDevice *dev)
       break;
 
     case C_SETTLE:
-      fpi_ssm_next_state (ssm);
+      if (self->verifying)
+        s7301_helper_start (self);
+      else
+        fpi_ssm_next_state (ssm);
       break;
 
     case C_SETUP:
@@ -2220,7 +2377,10 @@ s7301_capture_loop (FpiSsm *ssm, FpDevice *dev)
       break;
 
     case C_HELPER:
-      s7301_helper_start (self);
+      if (self->verifying)
+        s7301_send_probes (self);
+      else
+        s7301_helper_start (self);
       break;
 
     case C_RESULT:
@@ -2393,7 +2553,8 @@ s7301_dev_verify (FpDevice *dev)
 
   fpi_device_report_finger_status (dev, FP_FINGER_STATUS_NEEDED);
 
-  self->ssm = fpi_ssm_new (dev, s7301_capture_loop, C_NUM_STATES);
+  self->ssm = fpi_ssm_new_full (dev, s7301_capture_loop, C_NUM_STATES,
+                                C_SESSION_CLOSE, "samsung7301-verify");
   fpi_ssm_start (self->ssm, s7301_capture_complete);
 }
 

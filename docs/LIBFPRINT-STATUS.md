@@ -1,15 +1,11 @@
 # libfprint driver status
 
-*Current as of 2026-10-25.*
+The driver description follows the source tree. Dated measurements apply
+to the builds identified in each section.
 
-This document describes the **current** stack, the measurements that were
-made with it, and what is still open.  The earlier NBIS/bozorth3 approach
-is kept in a separate section at the end and is **not** the current
-behaviour.
+## The installed stack on 2026-10-25
 
-## The installed stack
-
-Two files are installed on this machine:
+The October measurements used these files:
 
 | file | sha256 |
 |---|---|
@@ -18,7 +14,7 @@ Two files are installed on this machine:
 
 The helper is `root:root` with mode `755`.
 
-### The driver
+## The driver
 
 The driver is a **plain `FpDevice`**, not an `FpImageDevice`.  The frames of
 this sensor do not carry enough minutiae for libfprint's NBIS/bozorth3 path,
@@ -28,7 +24,7 @@ the helper.
 | | |
 |---|---|
 | frame | native 160x160, 8 bit grey, no header, no resizing |
-| burst | verification checks after every 4 frames up to 16; enrollment uses 16; 80 ms apart |
+| burst | verification checks at frames 2, 4, 8, 12 and 16; enrollment uses 16; 80 ms apart |
 | settle | 150 ms of contact before the first exposure |
 | finger | decided by the capacitive zones, 7 of 12 covered |
 | USB interface | claimed explicitly, released on close and on a failed open |
@@ -42,7 +38,7 @@ the whole burst to the matcher for frame selection.
 
 The helper is a separate NativeAOT program that runs the real
 **SourceAFIS 3.14** matcher.  The driver never links against it: it writes
-the frames into the helper over a pipe and reads one result line back.
+the frames into the helper over a pipe and reads one result per batch.
 
 The image preparation is the one that was validated with the sensor:
 
@@ -149,7 +145,7 @@ old finger-removal wait could last indefinitely while the finger stayed down.
 A later successful run took **8.00 s**, including **4.53 s** waiting for
 finger removal.
 
-The installed C driver now checks a verification after **4 frames**. It accepts
+The October build checks a verification after **4 frames**. It accepts
 an early match only when both capture quality and the identity score reach
 the existing threshold of **40**. Otherwise it retains those frames and
 continues to the original **16-frame** limit before deciding mismatch or
@@ -221,6 +217,16 @@ before triggering the next frame. After an unsuccessful check at frame 4,
 8 or 12, the driver waits only for the remaining time, if any. This removes
 up to 80 ms of redundant wait per checkpoint (up to 240 ms per attempt).
 Enrollment and the match thresholds are unchanged.
+
+## One matcher session per verification (2026-12-14)
+
+After contact settles, the driver sends the enrolled frames to a new helper.
+The helper extracts their templates while the sensor captures the first two
+probes. It reuses those templates only for this press. Verification sends
+batches of 2, 2, 4, 4 and 4 probes until a match or the 16-frame limit.
+Only a match can end a burst early. The driver checks the final exit status
+and rejects extra output before reporting a result. Enrollment continues
+to use one request per stage. The timing above predates this change.
 
 ## Still open
 

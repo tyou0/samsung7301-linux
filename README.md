@@ -20,12 +20,12 @@ The sensor had **no driver at all** on Linux: `fprintd` did not even know the
 device existed (`NoSuchDevice: No devices available`).  All parts were written
 from scratch by reverse engineering Samsung's own Windows driver.
 
-## Status (2026-10-25)
+## Status
 
 | | |
 |---|---|
 | `fprintd` device discovery | works |
-| Driver | plain `FpDevice`, native 160x160 frames; verification checks after every 4 frames up to 16; enrollment uses 16 frames; 80 ms spacing, 150 ms settle |
+| Driver | plain `FpDevice`, native 160x160 frames; verification checks at frames 2, 4, 8, 12 and 16; enrollment uses 16 frames; 80 ms spacing, 150 ms settle |
 | Matcher | SourceAFIS 3.14 in a separate native helper, threshold 40, never lowered |
 | Stored print | protected `FPI_PRINT_RAW` print, version `samsung7301-sourceafis-v1` |
 | Enrolment | **completed** — all 5 stages passed, the print is stored in `fprintd`'s own storage |
@@ -40,14 +40,16 @@ authorization. Direct sudo authentication and login-screen timing remain
 unvalidated. Earlier missed touches remain unexplained; one successful
 verification does not establish detection reliability.
 
-### The installed stack
+### The installed stack on 2026-10-25
 
-The driver and the helper are installed on this machine:
+These hashes identify the build used for the October measurements.
 
 | file | sha256 |
 |---|---|
 | `/usr/local/lib/libfprint-2.so.2.0.0` | `8737b210534fa5610c396247e2ccd005efe065750d2f4a46a04e333c6b92be55` |
 | `/usr/local/libexec/libfprint-samsung7301-afis` | `2671d4360cff3c0f0c962921b4b6a4411fd23767fc163dfc68442a10f46ccae0` |
+
+### How verification works
 
 The helper is `root:root` with mode `755`.  The driver starts it with a
 fixed absolute path, without a shell and without any argument; the path is
@@ -56,14 +58,15 @@ not taken from the environment, from a print or from any other source.
 The driver no longer uses libfprint's image device interface.  It is a plain
 `FpDevice` that captures the native 160x160 frames itself, 80 ms apart after
 the finger has rested on the sensor for 150 ms, and hands the frames to the
-helper over a pipe. Verification checks after every 4 frames and, if
-necessary, continues the same burst to 16 frames. Time spent on an
+helper over a pipe. The helper extracts enrolled references once while
+the sensor captures the first two frames. It checks those two frames,
+then only new frames at 4, 8, 12 and 16 if needed. Time spent on an
 intermediate check counts toward the minimum 80 ms before the next frame.
 Verification restores the detection profile and finishes without waiting
 for finger removal. Enrollment still uses
-16 frames and requires finger removal between stages. The helper prints one result
-line, the driver validates that line and the exit status of the helper, and
-the run is bounded by 15 seconds.
+16 frames and requires finger removal between stages. The driver validates
+each reply and the helper's exit before reporting the result. Each helper
+process has a 15 second timeout.
 
 The image preparation inside the helper is the one that was validated with
 the sensor: a per frame min/max linear contrast stretch with integer
@@ -134,8 +137,8 @@ anyone.  The installed stack still has to prove itself end to end.
 
 ### Verification latency fix (2026-10-23)
 
-The installed C driver now checks verification after 4 frames, falls back to
-16 frames when needed, and finishes without waiting for finger removal.
+The October build checked verification after 4 frames, fell back to
+16 frames when needed, and finished without waiting for finger removal.
 The match threshold and enrollment behavior are unchanged. The build,
 regression checks, and independent review passed. A successful four-frame
 verification on 2026-10-25 took **1.21 seconds** from finger detection to
@@ -145,46 +148,44 @@ See [latency measurements and installation status](docs/LIBFPRINT-STATUS.md#veri
 
 ## Quick start
 
-The matcher helper has to be installed **before** the driver is used: the
-driver refuses to run without it.
+On x86-64 Linux with systemd and fprintd, run the installer from the
+repository root as your regular user.
 
 ```sh
-# 1. build and install the native matcher helper at its fixed path
-#    (the .NET 10 SDK and the SourceAFIS 3.14.0 package are needed)
-cd contrib/sourceafis-matcher
-dotnet publish -c Release -r linux-x64 -o /tmp/sourceafis-production-out
-sudo install -d -m755 /usr/local/libexec
-sudo install -m755 /tmp/sourceafis-production-out/libfprint-samsung7301-afis \
-              /usr/local/libexec/libfprint-samsung7301-afis
-sudo chown root:root /usr/local/libexec/libfprint-samsung7301-afis
-cd ../..
-#    the full instructions are in contrib/sourceafis-matcher/README.md
+./install.sh
+```
 
-# 2. permissions for the sensor
-sudo install -m644 contrib/99-samsung-7301.rules /etc/udev/rules.d/
-sudo udevadm control --reload && sudo udevadm trigger
+The script builds the native SourceAFIS helper and a pinned version of
+libfprint with the Samsung driver. It uses sudo for installation under
+`/usr/local`, installs the helper first, and restarts fprintd. It checks
+that the daemon loaded the new library. It saves previous binaries and
+links under `/var/backups/samsung7301-libfprint/` and restores them if
+activation fails. The installer leaves PAM and enrollment data alone.
 
-# 3. build and install the libfprint driver
-git clone https://gitlab.freedesktop.org/libfprint/libfprint.git
-cd libfprint
-cp /path/to/samsung7301-linux/contrib/samsung7301.c libfprint/drivers/
-# add it to libfprint/meson.build and meson.build, see docs/LIBFPRINT.md
-meson setup build -Ddoc=false -Dintrospection=false
-ninja -C build && sudo ninja -C build install
-sudo ldconfig
-sudo systemctl restart fprintd
-cd ..
+The build needs Git, a C toolchain, Meson, Ninja, pkg-config, the .NET 10
+SDK and Clang. Install development files for GLib, GUsb, GUdev, udev,
+Pixman, OpenSSL 3 and zlib. The first build requires network access to
+fetch libfprint and NuGet packages. The dynamic linker must search
+`/usr/local/lib` before the distribution's libfprint directory.
 
-# 4. let fprintd use the reader without a polkit prompt (optional, see the
-#    comment in the rule)
-sudo install -m644 contrib/49-samsung7301.rules /etc/polkit-1/rules.d/
+```sh
+# Compile both components without installing them.
+./install.sh --build-only
 
-# 5. enrol a finger — a FRESH enrolment, the old prints cannot be used
+# Use an existing Git checkout containing the pinned libfprint revision.
+LIBFPRINT_SRC=/path/to/libfprint ./install.sh
+```
+
+Existing `samsung7301-sourceafis-v1` prints remain usable. For a new
+setup, see [device permissions and manual installation](docs/LIBFPRINT.md).
+To enroll a new finger, run:
+
+```sh
 fprintd-enroll -f right-index-finger "$USER"
 ```
 
-Step 5 is a **fresh** enrolment and it takes the five stages of the driver:
-hold the finger flat and still on the reader for about **8 seconds** per
+Fresh enrollment takes five stages. Hold the finger flat and still on
+the reader for about **8 seconds** per
 stage, **lift it for about 2 seconds** between the stages, and repeat that
 five times.  Lift it completely between the stages — a finger that stays on
 the reader is not a new stage.

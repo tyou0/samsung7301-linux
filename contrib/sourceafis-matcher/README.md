@@ -12,11 +12,11 @@ never links against it.
 
 The helper is deliberately small and boring:
 
-* it reads one binary blob from stdin and writes one line to stdout,
+* it reads native frames from stdin and writes one result per batch to stdout,
 * it never touches a file, the network or an image codec,
 * it never serializes a template — the templates live in RAM only,
 * it writes nothing to stderr when it succeeds, and
-* every failure exits with a non zero status and prints no result line.
+* every failure exits with a nonzero status and invalidates the whole run.
 
 ## Requirements
 
@@ -76,7 +76,7 @@ helper is ever read from.
 
 ## The protocol
 
-### Input
+### Enrollment and older drivers (`S731AF01`)
 
 stdin carries exactly one blob, little endian:
 
@@ -96,9 +96,24 @@ The helper reads the header first, validates the counts and then reads
 exactly the announced number of bytes, so it never allocates more than the
 protocol allows.
 
-### Output
+### Verification (`S731AF02`)
 
-On success exactly one line is printed, ended by a newline:
+The 16-byte header contains the eight ASCII bytes `S731AF02`, a reserved
+zero `u32` and a reference count of 1 to 32 as a `u32`. All integers are
+little endian. The reference frames follow immediately. The helper extracts
+them once and retains the templates in memory only for this process.
+
+Each subsequent batch starts with a `u32` count followed by that many
+probe frames. At least one batch is required. Each batch must contain at
+least one probe and the session may contain at most 16 probes in total.
+Each reply starts with a `u32` byte length followed by the result line,
+including its newline. Indices refer to the current batch. The driver
+closes stdin at a batch boundary and requires a clean exit with no extra
+output before reporting a result.
+
+### Result line
+
+Each successful batch produces one line ending in a newline:
 
 ```
 OK <quality_max> <best_cross> <selected_count> <i0> <i1> <i2> <i3>
@@ -115,8 +130,8 @@ The scores are printed with the full precision of a double and in the
 invariant format.  They are on the scale of SourceAFIS and are not bounded
 from above.
 
-On any error nothing is printed on stdout, a message is written to stderr
-and the exit status is non zero.
+An error produces a diagnostic on stderr and a nonzero exit status.
+Any earlier replies from that session must be discarded.
 
 ## The scoring
 

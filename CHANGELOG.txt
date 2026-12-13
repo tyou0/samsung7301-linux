@@ -1,3 +1,8 @@
+2026-12-03 - Less work on later verification checks
+- Score each captured probe once instead of rescoring earlier probes at
+  every check. A full 16-frame attempt sends 16 probes to the matcher
+  instead of 40. Verification thresholds and enrollment are unchanged.
+
 2026-11-26 - Faster matching
 - The matcher helper builds one FingerprintMatcher per probe and reuses it
   for the self match and every reference, and extracts the templates in

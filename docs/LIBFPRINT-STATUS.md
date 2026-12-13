@@ -34,8 +34,9 @@ the helper.
 | USB interface | claimed explicitly, released on close and on a failed open |
 | threshold | 40, never lowered |
 
-Every frame of the burst is a real frame of the sensor and all of them are
-kept; the matcher decides which of them carry any ridge information.
+Every frame of the burst is a real frame of the sensor. During verification,
+the matcher scores each batch of new frames once; enrollment still passes
+the whole burst to the matcher for frame selection.
 
 ### The helper
 

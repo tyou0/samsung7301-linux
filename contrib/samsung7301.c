@@ -446,8 +446,11 @@ struct _FpiDeviceSamsung7301
   guint   image_pending;
   GError *image_error;
 
-  /* The frames of the burst that is being captured. */
+  /* Pending verification probes, or the whole enrollment burst. */
   GPtrArray *frames;
+  guint     scored_frames; /* verification probes discarded after a check */
+  double    verify_quality_max;
+  double    verify_best_cross;
   gint64     next_trigger_at; /* monotonic deadline after an intermediate frame */
 
   /* The reference frames: the frames that were enrolled so far during an
@@ -1765,12 +1768,13 @@ s7301_img_after_prime (FpiUsbTransfer *t, FpDevice *dev, gpointer ud, GError *er
                            s7301_img_after_write, self);
 }
 
-/* One frame of the burst was read.  Every frame that was read is a real
- * frame of the sensor, so all of them are kept; the matcher decides which
- * of them carry any ridge information. */
+/* One frame of the burst was read. The matcher decides which frames carry
+ * usable ridge information. */
 static void
 s7301_burst_next (FpiDeviceSamsung7301 *self)
 {
+  const guint captured = self->scored_frames + self->frames->len;
+
   if (self->cancelled || fpi_device_action_is_cancelled (FP_DEVICE (self)))
     {
       fpi_ssm_mark_failed (self->ssm,
@@ -1780,17 +1784,16 @@ s7301_burst_next (FpiDeviceSamsung7301 *self)
     }
 
   if (self->verifying &&
-      (self->frames->len % VERIFY_EARLY_FRAMES == 0 ||
-       self->frames->len == CAPTURE_FRAMES))
+      (captured % VERIFY_EARLY_FRAMES == 0 || captured == CAPTURE_FRAMES))
     {
-      if (self->frames->len < CAPTURE_FRAMES)
+      if (captured < CAPTURE_FRAMES)
         self->next_trigger_at = g_get_monotonic_time () +
                                 BURST_DELAY * G_TIME_SPAN_MILLISECOND;
       fpi_ssm_jump_to_state (self->ssm, C_HELPER);
       return;
     }
 
-  if (self->frames->len < CAPTURE_FRAMES)
+  if (captured < CAPTURE_FRAMES)
     {
       /* The next frame of the burst; the capture gain stays in place. */
       fpi_ssm_jump_to_state_delayed (self->ssm, C_TRIGGER, BURST_DELAY);
@@ -1825,7 +1828,7 @@ s7301_img_transfer_done (FpiDeviceSamsung7301 *self, GError *err)
 
   g_ptr_array_add (self->frames, g_memdup2 (self->img_buf + IMG_HEADER, IMG_SIZE));
   fp_dbg ("samsung7301: captured frame %u of %u",
-          self->frames->len, CAPTURE_FRAMES);
+          self->scored_frames + self->frames->len, CAPTURE_FRAMES);
 
   s7301_burst_next (self);
 }
@@ -2074,9 +2077,7 @@ s7301_enroll_retry (FpiDeviceSamsung7301 *self)
 static void
 s7301_verify_result (FpiDeviceSamsung7301 *self)
 {
-  S7301HelperResult *result = &self->helper_result;
-
-  if (result->quality_max < AFIS_THRESHOLD)
+  if (self->verify_quality_max < AFIS_THRESHOLD)
     {
       self->verify_result = FPI_MATCH_ERROR;
       self->verify_error = fpi_device_retry_new_msg (FP_DEVICE_RETRY_GENERAL,
@@ -2086,8 +2087,8 @@ s7301_verify_result (FpiDeviceSamsung7301 *self)
     }
 
   self->verify_error = NULL;
-  self->verify_result = (result->best_cross >= AFIS_THRESHOLD) ? FPI_MATCH_SUCCESS
-                                                               : FPI_MATCH_FAIL;
+  self->verify_result = (self->verify_best_cross >= AFIS_THRESHOLD) ? FPI_MATCH_SUCCESS
+                                                                   : FPI_MATCH_FAIL;
 }
 
 static void
@@ -2107,18 +2108,20 @@ s7301_result (FpiDeviceSamsung7301 *self)
       return;
     }
 
-  if (self->frames->len < CAPTURE_FRAMES &&
-      result->quality_max >= AFIS_THRESHOLD &&
-      result->best_cross >= AFIS_THRESHOLD)
-    {
-      s7301_verify_result (self);
-      fpi_ssm_jump_to_state (self->ssm, C_RESTORE_DETECT);
-      return;
-    }
+  /* Cross scores only include probes that individually meet the quality
+   * threshold. The maxima of the batches are the maxima of the burst. */
+  self->verify_quality_max = MAX (self->verify_quality_max, result->quality_max);
+  self->verify_best_cross = MAX (self->verify_best_cross, result->best_cross);
 
-  if (self->frames->len < CAPTURE_FRAMES)
+  if (self->scored_frames + self->frames->len < CAPTURE_FRAMES &&
+      (self->verify_quality_max < AFIS_THRESHOLD ||
+       self->verify_best_cross < AFIS_THRESHOLD))
     {
       const gint64 remaining = self->next_trigger_at - g_get_monotonic_time ();
+
+      /* The next helper run needs only the probes captured after this check. */
+      self->scored_frames += self->frames->len;
+      g_ptr_array_set_size (self->frames, 0);
 
       /* Matching already counts toward the minimum inter-frame delay.
        * Round up so a fractional millisecond never shortens it. */
@@ -2238,6 +2241,10 @@ s7301_capture_complete (FpiSsm *ssm, FpDevice *dev, GError *error)
   /* Verification completion reports finger-off; keep the next scan in sync. */
   if (self->verifying)
     self->finger_present = FALSE;
+
+  self->scored_frames = 0;
+  self->verify_quality_max = 0.0;
+  self->verify_best_cross = 0.0;
 
   self->ssm = NULL;
   self->enroll_print = NULL;

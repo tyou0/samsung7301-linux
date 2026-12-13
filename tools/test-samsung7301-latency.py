@@ -75,6 +75,8 @@ typedef struct {
   FpDevice parent;
   FpiSsm *ssm;
   GPtrArray *frames;
+  guint scored_frames;
+  double verify_quality_max, verify_best_cross;
   gint64 next_trigger_at;
   S7301HelperResult helper_result;
   gboolean enrolling, verifying, cancelled, finger_present;
@@ -105,11 +107,15 @@ enum { FP_DEVICE_RETRY_GENERAL = 1 };
 #define FP_DEVICE_ERROR 3
 #define FP_DEVICE_ERROR_PROTO 4
 #define G_TIME_SPAN_MILLISECOND 1000
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
 #define fp_dbg(...) ((void) 0)
 
 static gint64 monotonic_time;
 static gint64 g_get_monotonic_time(void)
 { return monotonic_time; }
+
+static void g_ptr_array_set_size(GPtrArray *array, guint length)
+{ array->len = length; }
 
 static GError *g_error_new_literal(int domain, int code, const char *message)
 { (void) domain; (void) message; GError *e = calloc(1, sizeof(*e)); e->code = code; return e; }
@@ -171,44 +177,69 @@ static void test_burst_gates_helper_and_keeps_enrollment(void)
   assert(ssm.action == ACT_NEXT && ssm.target == C_RESTORE_DETECT);
 }
 
-static void test_initial_success_and_fallback(void)
+static void test_success_at_each_checkpoint(void)
 {
   FpiDeviceSamsung7301 d; FpiSsm ssm; GPtrArray frames;
-  setup(&d, &ssm, &frames, 4); d.verifying = TRUE;
-  d.helper_result.quality_max = 40; d.helper_result.best_cross = 40;
-  s7301_result(&d);
-  assert(d.verify_result == FPI_MATCH_SUCCESS && !d.verify_error);
-  assert(ssm.action == ACT_JUMP && ssm.target == C_RESTORE_DETECT);
+  for (guint match_at = VERIFY_EARLY_FRAMES; match_at <= CAPTURE_FRAMES;
+       match_at += VERIFY_EARLY_FRAMES) {
+    setup(&d, &ssm, &frames, 0); d.verifying = TRUE;
+    for (guint captured = 1; captured <= match_at; captured++) {
+      frames.len++;
+      s7301_burst_next(&d);
+      if (captured % VERIFY_EARLY_FRAMES != 0) {
+        assert(ssm.action == ACT_DELAYED && ssm.target == C_TRIGGER);
+        continue;
+      }
+      assert(ssm.action == ACT_JUMP && ssm.target == C_HELPER && frames.len == 4);
+      d.helper_result.quality_max = 40;
+      d.helper_result.best_cross = captured == match_at ? 40 : 39;
+      s7301_result(&d);
+      if (captured != match_at)
+        assert(ssm.target == C_TRIGGER);
+    }
+    assert(d.verify_result == FPI_MATCH_SUCCESS && !d.verify_error);
+    assert(ssm.action == ACT_JUMP && ssm.target == C_RESTORE_DETECT);
+  }
+}
 
-  setup(&d, &ssm, &frames, 8); d.verifying = TRUE;
-  d.helper_result.quality_max = 40; d.helper_result.best_cross = 40;
-  s7301_result(&d);
-  assert(d.verify_result == FPI_MATCH_SUCCESS && !d.verify_error);
-  assert(ssm.action == ACT_JUMP && ssm.target == C_RESTORE_DETECT);
+static void test_fallback(void)
+{
+  FpiDeviceSamsung7301 d; FpiSsm ssm; GPtrArray frames;
 
   for (int weak = 0; weak < 2; weak++) {
     setup(&d, &ssm, &frames, 4); d.verifying = TRUE;
-    d.helper_result.quality_max = weak ? 50 : 39;
-    d.helper_result.best_cross = weak ? 39 : 90;
+    d.helper_result.quality_max = weak ? 39 : 50;
+    d.helper_result.best_cross = weak ? 0 : 39;
     s7301_burst_next(&d);
     assert(ssm.action == ACT_JUMP && ssm.target == C_HELPER);
     monotonic_time += 25500; /* 25.5 ms matching leaves 54.5 ms to round up. */
     s7301_result(&d);
     assert(ssm.action == ACT_DELAYED && ssm.target == C_TRIGGER && ssm.delay == 55);
-    assert(frames.len == 4 && d.verify_result == FPI_MATCH_FAIL && !d.verify_error);
-    for (frames.len = 5; frames.len < 16; frames.len++) {
+    assert(d.verify_result == FPI_MATCH_FAIL && !d.verify_error);
+    for (guint captured = 5; captured <= CAPTURE_FRAMES; captured++) {
+      frames.len++;
       ssm.action = ACT_NONE;
       monotonic_time += 185000;
       s7301_burst_next(&d);
-      if (frames.len % VERIFY_EARLY_FRAMES == 0) {
-        /* An intermediate check that stays weak continues the burst. */
-        assert(ssm.action == ACT_JUMP && ssm.target == C_HELPER);
+      if (captured % VERIFY_EARLY_FRAMES == 0) {
+        assert(ssm.action == ACT_JUMP && ssm.target == C_HELPER && frames.len == 4);
+        /* Later batches are too weak on their own, including the final one. */
+        d.helper_result.quality_max = 35;
+        d.helper_result.best_cross = 0;
+        if (captured == CAPTURE_FRAMES) {
+          s7301_result(&d);
+          assert(d.verify_result == (weak ? FPI_MATCH_ERROR : FPI_MATCH_FAIL));
+          assert((d.verify_error != NULL) == weak);
+          assert(ssm.action == ACT_JUMP && ssm.target == C_RESTORE_DETECT);
+          free(d.verify_error);
+          break;
+        }
         ssm.action = ACT_NONE;
         /* A later check gets a fresh interval, not the deadline from frame 4. */
-        monotonic_time += frames.len == 8 ? 12500 : (weak ? 140000 : 80000);
+        monotonic_time += captured == 8 ? 12500 : (weak ? 140000 : 80000);
         s7301_result(&d);
         assert(ssm.target == C_TRIGGER);
-        if (frames.len == 8)
+        if (captured == 8)
           assert(ssm.action == ACT_DELAYED && ssm.delay == 68);
         else
           assert(ssm.action == ACT_JUMP);
@@ -217,27 +248,12 @@ static void test_initial_success_and_fallback(void)
         assert(ssm.action == ACT_DELAYED && ssm.target == C_TRIGGER);
       }
     }
-    ssm.action = ACT_NONE;
-    s7301_burst_next(&d);
-    assert(ssm.action == ACT_JUMP && ssm.target == C_HELPER);
   }
 }
 
-static void test_final_decisions_and_restore(void)
+static void test_restore(void)
 {
   FpiDeviceSamsung7301 d; FpiSsm ssm; GPtrArray frames;
-  setup(&d, &ssm, &frames, 16); d.verifying = TRUE;
-  d.helper_result.quality_max = 50; d.helper_result.best_cross = 39;
-  s7301_result(&d);
-  assert(d.verify_result == FPI_MATCH_FAIL && !d.verify_error);
-  assert(ssm.action == ACT_JUMP && ssm.target == C_RESTORE_DETECT);
-
-  setup(&d, &ssm, &frames, 16); d.verifying = TRUE;
-  d.helper_result.quality_max = 39; d.helper_result.best_cross = 90;
-  s7301_result(&d);
-  assert(d.verify_result == FPI_MATCH_ERROR && d.verify_error);
-  assert(ssm.action == ACT_JUMP && ssm.target == C_RESTORE_DETECT);
-
   setup(&d, &ssm, &frames, 16); d.verifying = TRUE;
   s7301_restore_detect_done(&d.parent, &ssm, NULL, 0, NULL);
   assert(ssm.action == ACT_COMPLETE);
@@ -249,33 +265,48 @@ static void test_final_decisions_and_restore(void)
   assert(ssm.action == ACT_FAILED);
 }
 
-static void test_completion_reset_allows_next_scan_to_report_present(void)
+static void test_cancelled_burst_does_not_affect_next_scan(void)
 {
   FpiDeviceSamsung7301 d; FpiSsm ssm; GPtrArray frames;
   guint8 zones[3] = { 0, 0, 0x7f };
   setup(&d, &ssm, &frames, 4); d.verifying = TRUE; d.finger_present = TRUE;
-  s7301_capture_completion_bookkeeping(&d); /* also runs on the cancellation path */
+  d.helper_result.quality_max = 50; d.helper_result.best_cross = 39;
+  s7301_burst_next(&d);
+  s7301_result(&d);
+  d.parent.action_cancelled = TRUE;
+  frames.len++;
+  s7301_burst_next(&d);
+  assert(ssm.action == ACT_FAILED && ssm.error && ssm.error->code == G_IO_ERROR_CANCELLED);
+  free(ssm.error);
+  s7301_capture_completion_bookkeeping(&d);
+  d.parent.action_cancelled = FALSE;
+  frames.len = 0; /* The next scan starts with a fresh frame array. */
   assert(!d.finger_present);
   s7301_zones_done(&d.parent, &ssm, zones, sizeof(zones), NULL);
   assert(d.finger_present && d.parent.present_reports == 1);
   assert(ssm.action == ACT_NEXT_DELAYED && ssm.delay == CONTACT_SETTLE);
-}
 
-static void test_cancelled_burst_stops(void)
-{
-  FpiDeviceSamsung7301 d; FpiSsm ssm; GPtrArray frames;
-  setup(&d, &ssm, &frames, 4); d.verifying = TRUE; d.parent.action_cancelled = TRUE;
-  s7301_burst_next(&d);
-  assert(ssm.action == ACT_FAILED && ssm.error && ssm.error->code == G_IO_ERROR_CANCELLED);
+  d.helper_result.quality_max = 39; d.helper_result.best_cross = 0;
+  for (guint captured = 1; captured <= CAPTURE_FRAMES; captured++) {
+    frames.len++;
+    s7301_burst_next(&d);
+    if (captured % VERIFY_EARLY_FRAMES == 0) {
+      assert(ssm.action == ACT_JUMP && ssm.target == C_HELPER);
+      s7301_result(&d);
+      assert(ssm.target == (captured == CAPTURE_FRAMES ? C_RESTORE_DETECT : C_TRIGGER));
+    }
+  }
+  assert(d.verify_result == FPI_MATCH_ERROR && d.verify_error);
+  free(d.verify_error);
 }
 
 int main(void)
 {
   test_burst_gates_helper_and_keeps_enrollment();
-  test_initial_success_and_fallback();
-  test_final_decisions_and_restore();
-  test_completion_reset_allows_next_scan_to_report_present();
-  test_cancelled_burst_stops();
+  test_success_at_each_checkpoint();
+  test_fallback();
+  test_restore();
+  test_cancelled_burst_does_not_affect_next_scan();
   puts("Samsung 7301 latency state checks passed");
   return 0;
 }
